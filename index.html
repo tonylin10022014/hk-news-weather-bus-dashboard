@@ -4,7 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>香港新聞、Threads 熱話、天氣及實時巴士儀表板</title>
-  <!-- SheetJS 用於直接在瀏覽器匯出帶日期時間的 .xlsx Excel 檔案 -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <style>
     :root {
@@ -112,7 +111,6 @@
 
   <!-- 天氣 + 實時巴士並排區 -->
   <div class="grid-2">
-    <!-- 左側：香港天氣 -->
     <div class="panel">
       <div class="panel-title">
         <span>香港天氣實況、未來每小時降雨 &amp; 九天預報</span>
@@ -141,14 +139,12 @@
       </div>
     </div>
 
-    <!-- 右側：香港巴士實時到站 (10組路線最近5班 + 5個車站所有車) -->
     <div class="panel">
       <div class="tabs">
         <button class="tab-btn active" id="tabBtnRoute" onclick="switchBusTab('route')">10組常用巴士 (最近5班)</button>
         <button class="tab-btn" id="tabBtnStation" onclick="switchBusTab('station')">5個車站所有車到站時間</button>
       </div>
 
-      <!-- 分頁 1：10組常用路線 -->
       <div id="busRouteView">
         <div class="slot-bar" id="busSlotBar"></div>
         <div class="row-flex">
@@ -173,7 +169,6 @@
         <div id="busStatusText" style="font-size:12px; color:#555; margin-top:4px;">請輸入巴士號碼或點選上方格位。</div>
       </div>
 
-      <!-- 分頁 2：5個車站所有車到站時間 -->
       <div id="busStationView" style="display:none;">
         <div class="slot-bar" id="stationSlotBar"></div>
         <div class="row-flex">
@@ -222,7 +217,9 @@
             <th style="width:95px;">操作</th>
           </tr>
         </thead>
-        <tbody id="newsTbody"></tbody>
+        <tbody id="newsTbody">
+          <tr><td colspan="5" style="text-align:center; padding:20px; color:#555;">正在從各新聞平台抓取最新頭條，請稍候...</td></tr>
+        </tbody>
       </table>
     </div>
   </div>
@@ -240,7 +237,7 @@
   </div>
 </dialog>
 
-<!-- 管理過濾字眼視窗（可隨時勾選／取消勾選恢復） -->
+<!-- 管理過濾字眼視窗 -->
 <dialog id="manageFilterDialog">
   <h3 style="margin-top:0;">管理過濾字眼（打勾 = 隱藏該字眼 ｜ 取消打勾 = 恢復顯示）</h3>
   <div class="row-flex">
@@ -258,7 +255,7 @@
 </dialog>
 
 <script>
-const STORAGE_KEY = "hk_dashboard_cfg_v1";
+const STORAGE_KEY = "hk_dashboard_cfg_v2";
 
 const DEFAULT_HIGHLIGHTS = "eClass, 停課, 教育局, 惡意攻擊, 漏洞, 私隱專員, 突發, 八號風球, 火災, OpenAI, Gemini, Claude, DeepSeek, NVIDIA, 減息, 恒指, 樓市";
 const DEFAULT_THREADS = "eClass, 香港, 突發, 停課, AI";
@@ -396,66 +393,125 @@ async function fetchWeather() {
 }
 
 // ============================================================================
-// 新聞與 Threads 關鍵字抓取 (透過 CORS 公開轉接器解析 XML RSS)
+// 多重 CORS 中繼新聞抓取引擎 (rss2json 主力 + corsproxy.io + allorigins 備援)
 // ============================================================================
-async function fetchSingleRss(cat, src, rssUrl, limit = 12) {
-  const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(rssUrl)}`;
-  const resp = await fetch(proxyUrl);
-  const wrapper = await resp.json();
-  const xmlText = wrapper.contents;
+function normalizeArticle(cat, src, rawTitle, link, pubRaw) {
+  let title = (rawTitle || "").trim();
+  let cleanLink = (link || "").trim();
+  if (!title || !cleanLink) return null;
+
+  let displaySrc = src;
+  if (title.includes(" - ")) {
+    const idx = title.lastIndexOf(" - ");
+    const tail = title.slice(idx + 3).trim();
+    title = title.slice(0, idx).trim();
+    if (["電視/電台焦點", "AASTOCKS/財經", "AI 全球焦點"].includes(src)) {
+      displaySrc = `${src.split("/")[0]} (${tail})`;
+    }
+  }
+  title = title.replace(/\s*[-|]\s*Threads\s*$/i, "").trim();
+
+  let pubTime = new Date().toLocaleString("sv-SE").slice(0, 16);
+  if (pubRaw) {
+    const d = new Date(pubRaw.replace(" ", "T"));
+    if (!isNaN(d)) pubTime = d.toLocaleString("sv-SE").slice(0, 16);
+  }
+  return { pubTime, cat, src: displaySrc, title, link: cleanLink };
+}
+
+function parseXmlToArticles(cat, src, xmlText, limit) {
   const doc = new DOMParser().parseFromString(xmlText, "text/xml");
   const items = Array.from(doc.querySelectorAll("item, entry")).slice(0, limit);
   const out = [];
-
   for (const el of items) {
-    let title = (el.querySelector("title")?.textContent || "").trim();
-    let link = (el.querySelector("link")?.textContent || el.querySelector("link")?.getAttribute("href") || "").trim();
+    const rawTitle = el.querySelector("title")?.textContent || "";
+    const link = el.querySelector("link")?.textContent || el.querySelector("link")?.getAttribute("href") || "";
     const pubRaw = el.querySelector("pubDate, published, updated")?.textContent || "";
-    if (!title || !link) continue;
-
-    let displaySrc = src;
-    if (title.includes(" - ")) {
-      const idx = title.lastIndexOf(" - ");
-      const tail = title.slice(idx + 3).trim();
-      title = title.slice(0, idx).trim();
-      if (["電視/電台焦點", "AASTOCKS/財經", "AI 全球焦點"].includes(src)) {
-        displaySrc = `${src.split("/")[0]} (${tail})`;
-      }
-    }
-    title = title.replace(/\s*[-|]\s*Threads\s*$/i, "").trim();
-
-    let pubTime = new Date().toLocaleString("sv-SE").slice(0, 16);
-    if (pubRaw) {
-      const d = new Date(pubRaw);
-      if (!isNaN(d)) pubTime = d.toLocaleString("sv-SE").slice(0, 16);
-    }
-
-    out.push({ pubTime, cat, src: displaySrc, title, link });
+    const norm = normalizeArticle(cat, src, rawTitle, link, pubRaw);
+    if (norm) out.push(norm);
   }
   return out;
 }
 
+async function fetchSingleRss(cat, src, rssUrl, limit = 12) {
+  // 方案 1：rss2json.com（專為瀏覽器 CORS 設計，直接回傳結構化 JSON）
+  try {
+    const r2jUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
+    const resp = await fetch(r2jUrl);
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.status === "ok" && Array.isArray(data.items) && data.items.length > 0) {
+        const out = [];
+        for (const it of data.items.slice(0, limit)) {
+          const norm = normalizeArticle(cat, src, it.title, it.link, it.pubDate);
+          if (norm) out.push(norm);
+        }
+        if (out.length > 0) return out;
+      }
+    }
+  } catch (e) {}
+
+  // 方案 2：corsproxy.io 直接抓取原始 XML
+  try {
+    const cpUrl = `https://corsproxy.io/?${encodeURIComponent(rssUrl)}`;
+    const resp = await fetch(cpUrl);
+    if (resp.ok) {
+      const xmlText = await resp.text();
+      const parsed = parseXmlToArticles(cat, src, xmlText, limit);
+      if (parsed.length > 0) return parsed;
+    }
+  } catch (e) {}
+
+  // 方案 3：codetabs 公開 CORS 代理備援
+  try {
+    const ctUrl = `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(rssUrl)}`;
+    const resp = await fetch(ctUrl);
+    if (resp.ok) {
+      const xmlText = await resp.text();
+      const parsed = parseXmlToArticles(cat, src, xmlText, limit);
+      if (parsed.length > 0) return parsed;
+    }
+  } catch (e) {}
+
+  return [];
+}
+
 async function fetchAllNewsAndThreads() {
-  const tasks = FEEDS.map(f => fetchSingleRss(f.cat, f.src, f.url, 12).catch(() => []));
+  const allTasks = FEEDS.map(f => ({ cat: f.cat, src: f.src, url: f.url, limit: 12 }));
   const tKws = parseKws(document.getElementById("threadsInput").value);
   for (const kw of tKws) {
     const q = encodeURIComponent(`(site:threads.net OR site:threads.com) "${kw}" when:3d`);
     const u = `https://news.google.com/rss/search?q=${q}&hl=zh-HK&gl=HK&ceid=HK:zh-Hant`;
-    tasks.push(fetchSingleRss("Threads 社群熱話", `Threads (#${kw})`, u, 8).catch(() => []));
+    allTasks.push({ cat: "Threads 社群熱話", src: `Threads (#${kw})`, url: u, limit: 8 });
   }
-  const results = await Promise.all(tasks);
-  const flat = results.flat();
+
+  // 分批並行（每批 4 個），避免免費 API 觸發頻率限制，並即時渲染畫面
   const seen = new Set();
-  allArticles = [];
-  for (const item of flat) {
-    const key = `${item.src}|${item.title}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      allArticles.push(item);
+  const freshList = [];
+  const batchSize = 4;
+
+  for (let i = 0; i < allTasks.length; i += batchSize) {
+    const batch = allTasks.slice(i, i + batchSize);
+    const batchResults = await Promise.all(
+      batch.map(t => fetchSingleRss(t.cat, t.src, t.url, t.limit))
+    );
+    for (const item of batchResults.flat()) {
+      const key = `${item.src}|${item.title}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        freshList.push(item);
+      }
+    }
+    if (freshList.length > 0) {
+      allArticles = [...freshList].sort((a, b) => b.pubTime.localeCompare(a.pubTime));
+      renderNewsTable();
     }
   }
-  allArticles.sort((a, b) => b.pubTime.localeCompare(a.pubTime));
-  renderNewsTable();
+
+  if (freshList.length === 0) {
+    document.getElementById("newsTbody").innerHTML =
+      `<tr><td colspan="5" style="text-align:center; padding:20px; color:#d90000;">暫時無法連線至新聞中繼服務（可能達到免費 API 每分鐘上限），請稍等 30 秒後按「立即更新全部」。</td></tr>`;
+  }
 }
 
 function isBlockedArticle(art) {
@@ -516,7 +572,6 @@ function renderNewsTable() {
   document.getElementById("newsCountLabel").textContent = `顯示 ${shown} 則（已自動過濾 ${hidden} 則廣告/黑名單）`;
 }
 
-// 一鍵過濾與管理視窗
 function openQuickFilter(title) {
   document.getElementById("qfOriginalTitle").textContent = title;
   document.getElementById("qfKeywordInput").value = title;
@@ -586,7 +641,7 @@ function deleteBlockRule(idx) {
 }
 
 // ============================================================================
-// 香港九巴 KMB + 城巴 CTB 實時到站時間 (10組路線 + 5個車站所有車)
+// 香港九巴 KMB + 城巴 CTB 實時到站時間
 // ============================================================================
 function switchBusTab(mode) {
   document.getElementById("busRouteView").style.display = mode === "route" ? "block" : "none";
@@ -787,7 +842,6 @@ function copyStopToStationSlot() {
   loadStationSlot(activeStationSlot);
 }
 
-// 分頁 2：5 個車站所有車到站時間
 async function searchStationByName() {
   const kw = document.getElementById("stationKwInput").value.trim();
   if (!kw) return;
@@ -867,9 +921,6 @@ function loadStationSlot(idx) {
   refreshStationAllBuses();
 }
 
-// ============================================================================
-// 匯出帶日期時間的 Excel (.xlsx)
-// ============================================================================
 function exportToExcel() {
   const now = new Date();
   const stamp = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,"0")}${String(now.getDate()).padStart(2,"0")}_${String(now.getHours()).padStart(2,"0")}${String(now.getMinutes()).padStart(2,"0")}${String(now.getSeconds()).padStart(2,"0")}`;
